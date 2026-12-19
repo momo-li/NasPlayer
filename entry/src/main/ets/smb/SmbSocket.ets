@@ -10,7 +10,9 @@ const MULTI_CONNECT_TIMEOUT_MS = 3000;
 
 export class SmbSocket {
   private tcp: socket.TCPSocket | undefined = undefined;
-  private recvBuffer: Uint8Array = new Uint8Array(0);
+  /** 分片接收队列：避免每次 message 回调都拷贝整个累积缓冲（大 READ 响应时是 O(n²) 拷贝） */
+  private recvParts: Uint8Array[] = [];
+  private recvTotal: number = 0;
   private closed: boolean = false;
   private onMessageCb: ((msg: Uint8Array) => void) | undefined = undefined;
   private onClosedCb: (() => void) | undefined = undefined;
@@ -46,6 +48,8 @@ export class SmbSocket {
         await tcp.connect(opts);
         this.tcp = tcp;
         this.closed = false;
+        this.recvParts = [];
+        this.recvTotal = 0;
         this.connectedFamily = target.family;
         this.registerHandlers(tcp);
         hilog.info(DOMAIN, TAG, 'tcp connected %{public}s family=%{public}d', target.address, target.family);
@@ -111,6 +115,8 @@ export class SmbSocket {
     }
     this.closed = true;
     this.connectedFamily = 0;
+    this.recvParts = [];
+    this.recvTotal = 0;
     const tcp = this.tcp;
     this.tcp = undefined;
     if (tcp !== undefined) {
@@ -122,18 +128,51 @@ export class SmbSocket {
     }
   }
 
+  private recvByte(index: number): number {
+    let remain = index;
+    for (let i = 0; i < this.recvParts.length; i++) {
+      const part = this.recvParts[i];
+      if (remain < part.length) {
+        return part[remain];
+      }
+      remain -= part.length;
+    }
+    return 0;
+  }
+
+  /** 从接收队列头部取出 count 字节（线性拷贝一次），剩余分片保留原样继续复用 */
+  private consumeBytes(count: number): Uint8Array {
+    const out = new Uint8Array(count);
+    let filled = 0;
+    while (filled < count) {
+      const part = this.recvParts[0];
+      const need = count - filled;
+      if (part.length <= need) {
+        out.set(part, filled);
+        filled += part.length;
+        this.recvParts.shift();
+      } else {
+        out.set(part.slice(0, need), filled);
+        this.recvParts[0] = part.slice(need);
+        filled += need;
+      }
+    }
+    this.recvTotal -= count;
+    return out;
+  }
+
   private handleData(chunk: Uint8Array): void {
-    const merged = new Uint8Array(this.recvBuffer.length + chunk.length);
-    merged.set(this.recvBuffer);
-    merged.set(chunk, this.recvBuffer.length);
-    this.recvBuffer = merged;
-    while (this.recvBuffer.length >= 4) {
-      const len = (this.recvBuffer[1] << 16) | (this.recvBuffer[2] << 8) | this.recvBuffer[3];
-      if (this.recvBuffer.length < 4 + len) {
+    if (chunk.length === 0) {
+      return;
+    }
+    this.recvParts.push(chunk);
+    this.recvTotal += chunk.length;
+    while (this.recvTotal >= 4) {
+      const len = (this.recvByte(1) << 16) | (this.recvByte(2) << 8) | this.recvByte(3);
+      if (this.recvTotal < 4 + len) {
         break;
       }
-      const msg = this.recvBuffer.slice(4, 4 + len);
-      this.recvBuffer = this.recvBuffer.slice(4 + len);
+      const msg = this.consumeBytes(4 + len).slice(4);
       if (this.onMessageCb !== undefined) {
         this.onMessageCb(msg);
       }

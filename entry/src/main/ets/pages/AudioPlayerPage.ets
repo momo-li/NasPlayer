@@ -350,8 +350,11 @@ export default struct AudioPlayerPage {
         serveErr.indexOf('closed') >= 0 || serveErr.indexOf('超时') >= 0)) {
       return true;
     }
+    // Error 的 message 不可枚举，JSON.stringify(new Error(...)) 是 "{}"，需单独取 message
+    const msg = e instanceof Error ? e.message : '';
     const detail = JSON.stringify(e);
-    return detail.indexOf('超时') >= 0 || detail.indexOf('Network') >= 0 ||
+    return msg.indexOf('超时') >= 0 || msg.indexOf('准备失败') >= 0 ||
+      detail.indexOf('超时') >= 0 || detail.indexOf('Network') >= 0 ||
       detail.indexOf('closed') >= 0 || detail.indexOf('socket') >= 0 ||
       detail.indexOf('5400102') >= 0 || detail.indexOf('5400103') >= 0;
   }
