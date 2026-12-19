@@ -782,12 +782,13 @@ export default struct PlayerPage {
         throw new Error('视频源加载超时');
       }
       player.surfaceId = this.surfaceId;
-      // prepare 加超时保护：网络瞬断（如 USB 连接导致 Wi-Fi 闪断）时避免无限卡加载
-      await this.prepareWithTimeout(player, 10000);
+      // prepare 加超时保护：网络瞬断（如 USB 连接导致 Wi-Fi 闪断）时避免无限卡加载；
+      // 慢链路下尾部 moov 的 1MB 块读取可能需要数秒，超时需留出余量（失败后也有静默重试兜底）
+      await this.prepareWithTimeout(player, 12000);
       // prepare() 的 Promise 会早于 stateChange('prepared') 抵达主线程（实测早约 60ms），
       // 此刻 player.state 仍是 initialized。若在 initialized 下设置 videoScaleType / 调 play()，
       // AVPlayer 会抛 5400102（Operate Not Permit）导致本次播放直接失败——大文件 prepare 越久越必现。
-      const prepared = await this.waitForState(player, 'prepared', 5000);
+      const prepared = await this.waitForState(player, 'prepared', 8000);
       hilog.info(0x0000, 'NasPlayer', 'playEntry: prepared, state=%{public}s', player.state);
       if (!prepared) {
         throw new Error(player.state === 'error' ? '视频源准备失败' : '视频准备超时');
@@ -851,13 +852,17 @@ export default struct PlayerPage {
   }
 
   private static isNetworkish(e: Object, serveErr: string): boolean {
-    const detail = JSON.stringify(e);
     if (serveErr.length > 0 &&
       (serveErr.indexOf('2303200') >= 0 || serveErr.indexOf('Network') >= 0 ||
         serveErr.indexOf('closed') >= 0 || serveErr.indexOf('超时') >= 0)) {
       return true;
     }
-    return detail.indexOf('超时') >= 0 || detail.indexOf('Network') >= 0 ||
+    // Error 的 message 不可枚举，JSON.stringify(new Error(...)) 是 "{}"，
+    // 必须单独取 message，否则 '视频准备超时' 等错误不会触发静默重试
+    const msg = e instanceof Error ? e.message : '';
+    const detail = JSON.stringify(e);
+    return msg.indexOf('超时') >= 0 || msg.indexOf('准备失败') >= 0 ||
+      detail.indexOf('超时') >= 0 || detail.indexOf('Network') >= 0 ||
       detail.indexOf('closed') >= 0 || detail.indexOf('socket') >= 0 ||
       detail.indexOf('5400102') >= 0 || detail.indexOf('5400103') >= 0;
   }

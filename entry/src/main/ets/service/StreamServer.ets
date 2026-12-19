@@ -6,17 +6,25 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const DOMAIN = 0x0000;
 const TAG = 'StreamServer';
-const CHUNK = 1048576;
+const STREAM_BLOCK = 1048576;
 const SEND_TIMEOUT_MS = 5000;
 const PREFETCH_TAIL = 4 * 1048576;
 const PREFETCH_HEAD = 1048576;
 const CACHE_LIMIT = 32 * 1048576;
+/** 后台（相邻视频）预取在流式请求空闲这么久之后才继续，避免挤占正在播放的带宽 */
+const STREAM_IDLE_MS = 4000;
+const PREFETCH_WAIT_IDLE_MAX_MS = 15000;
 
 interface HttpRequest {
   method: string;
   path: string;
   rangeStart: number | undefined;
   rangeEnd: number | undefined;
+  suffixLength: number | undefined;
+}
+
+interface ConnectionState {
+  closed: boolean;
 }
 
 interface CacheBlock {
@@ -44,11 +52,15 @@ export class StreamServer {
   private cacheBytes: number = 0;
   private headPrefetched: Map<string, boolean> = new Map<string, boolean>();
   private tailPrefetched: Map<string, boolean> = new Map<string, boolean>();
-  private prefetchTasks: Map<string, Promise<void>> = new Map<string, Promise<void>>();
+  /** 同一文件同一 1MB 块的在途 SMB 读取：预取与流请求共享，避免重复读慢链路 */
+  private inflightBlocks: Map<string, Promise<void>> = new Map<string, Promise<void>>();
+  private cacheEpoch: number = 0;
+  private activeStreams: number = 0;
+  private lastStreamActiveAt: number = 0;
   private prefetchQueue: string[] = [];
   private prefetchTail: Map<string, boolean> = new Map<string, boolean>();
   private prefetchBusy: boolean = false;
-  /** 最近一次被请求流式播放的路径：缓存淘汰时保护它 */
+  /** 最近一次被请求流式播放的路径：缓存淘汰时优先保留它 */
   private activePath: string = '';
 
   static getInstance(): StreamServer {
@@ -72,7 +84,13 @@ export class StreamServer {
   }
 
   urlFor(path: string): string {
-    return 'http://127.0.0.1:' + this.port + '/stream?f=' + encodeURIComponent(path);
+    // URL 路径带上真实文件名（含扩展名）：AVPlayer 才会把该媒体源当作可寻址资源并发送
+    // Range 请求。否则它对没有扩展名的本地流只做顺序下载，遇到 moov 在文件末尾的非
+    // faststart MP4（如 m3u8 合并/转存的文件）就无法取得索引，prepare 会一直卡住。
+    const slash = path.lastIndexOf('\\');
+    const base = slash >= 0 ? path.substring(slash + 1) : path;
+    return 'http://127.0.0.1:' + this.port + '/stream/' + encodeURIComponent(base) +
+      '?f=' + encodeURIComponent(path);
   }
 
   async start(): Promise<void> {
@@ -145,7 +163,7 @@ export class StreamServer {
    *  withTail=false 用于音频（没有 moov 尾部，预取尾部纯属浪费带宽）。 */
   async warmup(relPath: string, waitHeadMs: number = 0, withTail: boolean = true): Promise<number> {
     const size = await this.ensureSize(relPath);
-    const task = this.ensurePrefetch(relPath, size, withTail);
+    const task = this.ensurePrefetch(relPath, size, withTail, false);
     if (waitHeadMs > 0) {
       await StreamServer.raceTimeout(task, waitHeadMs);
     }
@@ -219,7 +237,7 @@ export class StreamServer {
 
   private async prefetchFull(relPath: string, withTail: boolean): Promise<void> {
     const size = await this.ensureSize(relPath);
-    await this.ensurePrefetch(relPath, size, withTail);
+    await this.ensurePrefetch(relPath, size, withTail, true);
   }
 
   private async ensureSize(relPath: string): Promise<number> {
@@ -232,50 +250,110 @@ export class StreamServer {
     return size;
   }
 
-  /** 每个文件的头/尾各只跑一次：已在跑就复用同一 Promise，已跑过就直接返回 */
-  private ensurePrefetch(relPath: string, size: number, withTail: boolean): Promise<void> {
-    const running = this.prefetchTasks.get(relPath);
-    if (running !== undefined) {
-      return running;
-    }
+  /** 按 1MB 块预取：头块与尾部块（从文件末尾往前，moov 在尾部时最先就绪）。
+   *  块级在途去重由 loadBlock 保证，预取与流请求命中同一块时共享同一次 SMB 读取。
+   *  成功后置位；失败不置位，后续 warmup/重试可再次触发。 */
+  private ensurePrefetch(relPath: string, size: number, withTail: boolean,
+    bg: boolean): Promise<void> {
     const needHead = this.headPrefetched.get(relPath) !== true;
     const needTail = withTail && this.tailPrefetched.get(relPath) !== true;
     if (!needHead && !needTail) {
       return Promise.resolve();
     }
-    if (needHead) {
-      this.headPrefetched.set(relPath, true);
-    }
-    if (needTail) {
-      this.tailPrefetched.set(relPath, true);
-    }
-    const task = this.prefetchSegments(relPath, size, needHead, needTail);
-    this.prefetchTasks.set(relPath, task);
-    task.then(() => {
-      this.prefetchTasks.delete(relPath);
-    }).catch((e: Error) => {
-      this.prefetchTasks.delete(relPath);
-      hilog.debug(DOMAIN, TAG, 'prefetch task failed path=%{public}s err=%{public}s', relPath, e.message);
-    });
-    return task;
+    return this.prefetchSegments(relPath, size, needHead, needTail, bg);
   }
 
-  private async prefetchSegments(relPath: string, size: number, head: boolean, tail: boolean): Promise<void> {
+  private async prefetchSegments(relPath: string, size: number, head: boolean, tail: boolean,
+    bg: boolean): Promise<void> {
     if (head) {
       try {
-        await this.prefetchRange(relPath, 0, Math.min(PREFETCH_HEAD, size));
+        const headEnd = Math.min(PREFETCH_HEAD, size);
+        let pos = 0;
+        while (pos < headEnd) {
+          if (bg) {
+            await this.waitStreamIdle();
+          }
+          const len = Math.min(STREAM_BLOCK, size - pos);
+          await this.loadBlock(relPath, pos, len);
+          pos += STREAM_BLOCK;
+        }
+        this.headPrefetched.set(relPath, true);
       } catch (e) {
-        hilog.warn(DOMAIN, TAG, 'prefetch head failed: %{public}s', JSON.stringify(e));
+        hilog.warn(DOMAIN, TAG, 'prefetch head failed path=%{public}s: %{public}s',
+          relPath, JSON.stringify(e));
       }
     }
     if (!tail) {
       return;
     }
     try {
-      const tailLen = Math.min(PREFETCH_TAIL, size);
-      await this.prefetchRange(relPath, Math.max(0, size - tailLen), tailLen);
+      let remaining = Math.min(PREFETCH_TAIL, size);
+      let blockStart = Math.floor((size - 1) / STREAM_BLOCK) * STREAM_BLOCK;
+      while (remaining > 0 && blockStart >= 0) {
+        if (bg) {
+          await this.waitStreamIdle();
+        }
+        const len = Math.min(STREAM_BLOCK, size - blockStart);
+        await this.loadBlock(relPath, blockStart, len);
+        remaining -= len;
+        blockStart -= STREAM_BLOCK;
+      }
+      this.tailPrefetched.set(relPath, true);
     } catch (e) {
-      hilog.warn(DOMAIN, TAG, 'prefetch tail failed: %{public}s', JSON.stringify(e));
+      hilog.warn(DOMAIN, TAG, 'prefetch tail failed path=%{public}s: %{public}s',
+        relPath, JSON.stringify(e));
+    }
+  }
+
+  /** 读取一个对齐块：已有缓存直接返回；同块已在读则复用同一 Promise；读完写入缓存 */
+  private loadBlock(relPath: string, blockStart: number, blockLen: number): Promise<void> {
+    if (blockLen <= 0) {
+      return Promise.resolve();
+    }
+    if (this.cacheSlice(relPath, blockStart, blockLen).length >= blockLen) {
+      return Promise.resolve();
+    }
+    const key = relPath + '#' + String(blockStart);
+    const existing = this.inflightBlocks.get(key);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const epoch = this.cacheEpoch;
+    const task = this.runBlock(relPath, blockStart, blockLen, key, epoch);
+    this.inflightBlocks.set(key, task);
+    return task;
+  }
+
+  private async runBlock(relPath: string, blockStart: number, blockLen: number, key: string,
+    epoch: number): Promise<void> {
+    const startedAt = Date.now();
+    try {
+      const data = await SmbService.getInstance().readRange(relPath, blockStart, blockLen);
+      if (data.length > 0 && epoch === this.cacheEpoch) {
+        this.cachePut(relPath, blockStart, data);
+        hilog.info(DOMAIN, TAG, 'block off=%{public}d len=%{public}d cost=%{public}dms path=%{public}s',
+          blockStart, data.length, Date.now() - startedAt, relPath);
+      }
+    } finally {
+      if (this.cacheEpoch === epoch) {
+        this.inflightBlocks.delete(key);
+      }
+    }
+  }
+
+  /** 后台预取让路：有流请求在传输或最近刚有传输时暂停，最多等一小会儿再继续 */
+  private async waitStreamIdle(): Promise<void> {
+    let waited = 0;
+    while (this.activeStreams > 0 || Date.now() - this.lastStreamActiveAt < STREAM_IDLE_MS) {
+      if (waited >= PREFETCH_WAIT_IDLE_MAX_MS) {
+        return;
+      }
+      await new Promise<void>((r) => {
+        setTimeout(() => {
+          r();
+        }, 500);
+      });
+      waited += 500;
     }
   }
 
@@ -288,30 +366,29 @@ export class StreamServer {
     })]);
   }
 
-  private async prefetchRange(relPath: string, start: number, len: number): Promise<void> {
-    const startedAt = Date.now();
-    const data = await SmbService.getInstance().readRange(relPath, start, len);
-    if (data.length === 0) {
-      return;
-    }
-    this.cachePut(relPath, start, data);
-    hilog.info(DOMAIN, TAG, 'prefetch off=%{public}d len=%{public}d cost=%{public}dms path=%{public}s',
-      start, data.length, Date.now() - startedAt, relPath);
-  }
-
   private cachePut(relPath: string, start: number, data: Uint8Array): void {
     let blocks = this.rangeCache.get(relPath);
     if (blocks === undefined) {
       blocks = [];
       this.rangeCache.set(relPath, blocks);
     }
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      if (b.start <= start && start + data.length <= b.start + b.data.length) {
+        return;
+      }
+    }
     blocks.push({ start: start, data: data });
     this.cacheBytes += data.length;
     if (this.cacheQueue.indexOf(relPath) < 0) {
       this.cacheQueue.push(relPath);
     }
-    // 淘汰时永远跳过“正在播放的文件”：窗口预取会写入大量缓存，不能把当前内容挤出去
-    while (this.cacheBytes > CACHE_LIMIT && this.cacheQueue.length > 1) {
+    this.trimCache();
+  }
+
+  /** 缓存超限按块淘汰：优先淘汰非当前播放文件；只剩当前文件时淘汰其最旧的块 */
+  private trimCache(): void {
+    while (this.cacheBytes > CACHE_LIMIT && this.cacheQueue.length > 0) {
       let victim = '';
       for (let i = 0; i < this.cacheQueue.length; i++) {
         if (this.cacheQueue[i] !== this.activePath) {
@@ -320,19 +397,30 @@ export class StreamServer {
         }
       }
       if (victim.length === 0) {
+        victim = this.cacheQueue[0];
+      }
+      const blocks = this.rangeCache.get(victim);
+      if (blocks === undefined || blocks.length === 0) {
+        this.rangeCache.delete(victim);
+        const qi = this.cacheQueue.indexOf(victim);
+        if (qi >= 0) {
+          this.cacheQueue.splice(qi, 1);
+        }
+        continue;
+      }
+      if (victim === this.activePath && blocks.length <= 1) {
         break;
       }
-      const victimIdx = this.cacheQueue.indexOf(victim);
-      if (victimIdx >= 0) {
-        this.cacheQueue.splice(victimIdx, 1);
-      }
-      const oldBlocks = this.rangeCache.get(victim);
-      if (oldBlocks !== undefined) {
-        for (let i = 0; i < oldBlocks.length; i++) {
-          this.cacheBytes -= oldBlocks[i].data.length;
+      const oldest = blocks[0];
+      blocks.splice(0, 1);
+      this.cacheBytes -= oldest.data.length;
+      if (blocks.length === 0) {
+        this.rangeCache.delete(victim);
+        const qi = this.cacheQueue.indexOf(victim);
+        if (qi >= 0) {
+          this.cacheQueue.splice(qi, 1);
         }
       }
-      this.rangeCache.delete(victim);
     }
   }
 
@@ -354,16 +442,18 @@ export class StreamServer {
   }
 
   private clearRangeCache(): void {
+    this.cacheEpoch += 1;
     this.rangeCache.clear();
+    this.inflightBlocks.clear();
     this.cacheQueue = [];
     this.cacheBytes = 0;
     this.headPrefetched.clear();
     this.tailPrefetched.clear();
-    this.prefetchTasks.clear();
     this.prefetchQueue = [];
     this.prefetchTail.clear();
     this.prefetchBusy = false;
     this.activePath = '';
+    this.lastStreamActiveAt = 0;
   }
 
   async stop(): Promise<void> {
@@ -400,6 +490,7 @@ export class StreamServer {
     hilog.info(DOMAIN, TAG, 'conn#%{public}d accepted total=%{public}d', connId, this.connections.length);
     let buffer = new Uint8Array(0);
     let chain: Promise<void> = Promise.resolve();
+    const state: ConnectionState = { closed: false };
     conn.on('message', (info: socket.SocketMessageInfo) => {
       const chunk = new Uint8Array(info.message);
       const merged = new Uint8Array(buffer.length + chunk.length);
@@ -413,17 +504,19 @@ export class StreamServer {
         buffer = buffer.slice(headerEnd + 4);
         headerEnd = StreamServer.findHeaderEnd(buffer);
         chain = chain.then(async () => {
-          await this.serve(conn, req, connId);
+          await this.serve(conn, req, connId, state);
         }).catch((e: BusinessError) => {
           hilog.debug(DOMAIN, TAG, 'conn#%{public}d serve task error: %{public}s', connId, JSON.stringify(e));
         });
       }
     });
     conn.on('close', () => {
+      state.closed = true;
       hilog.info(DOMAIN, TAG, 'conn#%{public}d closed by client', connId);
       this.removeConnection(conn);
     });
     conn.on('error', (err: BusinessError) => {
+      state.closed = true;
       hilog.warn(DOMAIN, TAG, 'conn#%{public}d client error: %{public}s', connId, JSON.stringify(err));
       this.removeConnection(conn);
     });
@@ -451,6 +544,7 @@ export class StreamServer {
     let path = '';
     let rangeStart: number | undefined = undefined;
     let rangeEnd: number | undefined = undefined;
+    let suffixLength: number | undefined = undefined;
     if (lines.length > 0) {
       const parts = lines[0].split(' ');
       if (parts.length >= 2) {
@@ -470,10 +564,13 @@ export class StreamServer {
             const spec = value.substring(m + 1);
             const dash = spec.indexOf('-');
             if (dash > 0) {
+              // bytes=N- 或 bytes=N-M；开放区间（N-）尾部为空，不能解析成 bytes=N-0 而只回 1 字节
               rangeStart = Number(spec.substring(0, dash));
-              rangeEnd = Number(spec.substring(dash + 1));
+              const tail = spec.substring(dash + 1).trim();
+              rangeEnd = tail.length > 0 ? Number(tail) : undefined;
             } else if (dash === 0) {
-              rangeEnd = -1;
+              // bytes=-M：最后 M 字节（需等拿到文件大小后再换算起始偏移）
+              suffixLength = Number(spec.substring(1).trim());
             } else {
               rangeStart = Number(spec);
             }
@@ -485,7 +582,8 @@ export class StreamServer {
       method: method,
       path: path,
       rangeStart: rangeStart,
-      rangeEnd: rangeEnd
+      rangeEnd: rangeEnd,
+      suffixLength: suffixLength
     };
     return req;
   }
@@ -500,7 +598,8 @@ export class StreamServer {
     return size;
   }
 
-  private async serve(conn: socket.TCPSocketConnection, req: HttpRequest, connId: number): Promise<void> {
+  private async serve(conn: socket.TCPSocketConnection, req: HttpRequest, connId: number,
+    state: ConnectionState): Promise<void> {
     const startedAt = Date.now();
     try {
       const qIdx = req.path.indexOf('?f=');
@@ -508,8 +607,8 @@ export class StreamServer {
       if (qIdx >= 0) {
         relPath = decodeURIComponent(req.path.substring(qIdx + 3));
       }
-      hilog.info(DOMAIN, TAG, 'conn#%{public}d req method=%{public}s range=[%{public}s,%{public}s] path=%{public}s',
-        connId, req.method, String(req.rangeStart), String(req.rangeEnd), relPath);
+      hilog.info(DOMAIN, TAG, 'conn#%{public}d req method=%{public}s range=[%{public}s,%{public}s/%{public}s] path=%{public}s',
+        connId, req.method, String(req.rangeStart), String(req.rangeEnd), String(req.suffixLength), relPath);
       if (relPath.length === 0) {
         await StreamServer.sendText(conn, 'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n');
         return;
@@ -524,14 +623,21 @@ export class StreamServer {
         hilog.info(DOMAIN, TAG, 'HEAD responded');
         return;
       }
-      if (req.rangeStart !== undefined) {
-        let start = req.rangeStart;
+      const hasSuffix = req.suffixLength !== undefined && req.suffixLength > 0;
+      if (req.rangeStart !== undefined || hasSuffix) {
+        let start = 0;
         let end = size - 1;
-        if (req.rangeEnd !== undefined && req.rangeEnd >= 0) {
-          end = Math.min(end, req.rangeEnd);
-          start = Math.min(start, end);
+        if (req.rangeStart !== undefined) {
+          start = req.rangeStart;
+          if (req.rangeEnd !== undefined && req.rangeEnd >= 0) {
+            end = Math.min(end, req.rangeEnd);
+            start = Math.min(start, end);
+          }
+        } else if (req.suffixLength !== undefined) {
+          const suffix = Math.min(req.suffixLength, size);
+          start = size - suffix;
         }
-        if (start >= size || start > end) {
+        if (start >= size || start > end || start < 0) {
           await StreamServer.sendText(conn, 'HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n');
           return;
         }
@@ -539,13 +645,13 @@ export class StreamServer {
         await StreamServer.sendText(conn, 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes ' + start +
           '-' + end + '/' + size + '\r\nContent-Length: ' + len +
           '\r\nAccept-Ranges: bytes\r\nContent-Type: ' + type + '\r\n\r\n');
-        await this.streamRange(conn, relPath, start, len, connId);
+        await this.streamRange(conn, relPath, start, len, size, connId, state);
         hilog.info(DOMAIN, TAG, 'conn#%{public}d range done len=%{public}d cost=%{public}dms',
           connId, len, Date.now() - startedAt);
       } else {
         await StreamServer.sendText(conn, 'HTTP/1.1 200 OK\r\nContent-Length: ' + size +
           '\r\nAccept-Ranges: bytes\r\nContent-Type: ' + type + '\r\n\r\n');
-        await this.streamRange(conn, relPath, 0, size, connId);
+        await this.streamRange(conn, relPath, 0, size, size, connId, state);
         hilog.info(DOMAIN, TAG, 'conn#%{public}d full done len=%{public}d cost=%{public}dms',
           connId, size, Date.now() - startedAt);
       }
@@ -568,55 +674,49 @@ export class StreamServer {
   }
 
   private async streamRange(conn: socket.TCPSocketConnection, relPath: string,
-    start: number, len: number, connId: number): Promise<void> {
+    start: number, len: number, size: number, connId: number, state: ConnectionState): Promise<void> {
     let remaining = len;
     let pos = start;
-    while (remaining > 0) {
-      const n = Math.min(CHUNK, remaining);
-      const cached = this.cacheSlice(relPath, pos, n);
-      if (cached.length > 0) {
-        const cachedOpts: socket.TCPSendOptions = { data: cached.buffer as ArrayBuffer };
-        try {
-          await StreamServer.sendWithTimeout(conn, cachedOpts);
-        } catch (e) {
-          hilog.warn(DOMAIN, TAG, 'conn#%{public}d cache send failed pos=%{public}d: %{public}s',
-            connId, pos, JSON.stringify(e));
-          throw new ClientSendError(JSON.stringify(e));
+    this.activeStreams += 1;
+    this.lastStreamActiveAt = Date.now();
+    try {
+      while (remaining > 0) {
+        if (state.closed) {
+          throw new ClientSendError('client closed');
         }
-        hilog.debug(DOMAIN, TAG, 'conn#%{public}d cache hit pos=%{public}d len=%{public}d',
-          connId, pos, cached.length);
-        pos += cached.length;
-        remaining -= cached.length;
-        continue;
+        const cached = this.cacheSlice(relPath, pos, remaining);
+        if (cached.length > 0) {
+          const opts: socket.TCPSendOptions = { data: cached.buffer as ArrayBuffer };
+          try {
+            await StreamServer.sendWithTimeout(conn, opts);
+          } catch (e) {
+            hilog.warn(DOMAIN, TAG, 'conn#%{public}d send failed pos=%{public}d len=%{public}d: %{public}s',
+              connId, pos, cached.length, JSON.stringify(e));
+            throw new ClientSendError(JSON.stringify(e));
+          }
+          hilog.debug(DOMAIN, TAG, 'conn#%{public}d chunk pos=%{public}d len=%{public}d cache=true',
+            connId, pos, cached.length);
+          pos += cached.length;
+          remaining -= cached.length;
+          this.lastStreamActiveAt = Date.now();
+          continue;
+        }
+        const blockStart = Math.floor(pos / STREAM_BLOCK) * STREAM_BLOCK;
+        const blockLen = Math.min(STREAM_BLOCK, size - blockStart);
+        await this.loadBlock(relPath, blockStart, blockLen);
+        if (state.closed) {
+          throw new ClientSendError('client closed');
+        }
+        const after = this.cacheSlice(relPath, pos, remaining);
+        if (after.length === 0) {
+          hilog.warn(DOMAIN, TAG, 'conn#%{public}d read empty at pos=%{public}d remaining=%{public}d',
+            connId, pos, remaining);
+          break;
+        }
       }
-      const smbStartedAt = Date.now();
-      let data: Uint8Array;
-      try {
-        data = await SmbService.getInstance().readRange(relPath, pos, n);
-      } catch (e) {
-        hilog.error(DOMAIN, TAG, 'conn#%{public}d SMB read failed pos=%{public}d len=%{public}d cost=%{public}dms: %{public}s',
-          connId, pos, n, Date.now() - smbStartedAt, JSON.stringify(e));
-        throw e as Error;
-      }
-      if (data.length === 0) {
-        hilog.warn(DOMAIN, TAG, 'conn#%{public}d read empty at pos=%{public}d remaining=%{public}d',
-          connId, pos, remaining);
-        break;
-      }
-      const smbMs = Date.now() - smbStartedAt;
-      const opts: socket.TCPSendOptions = { data: data.buffer as ArrayBuffer };
-      const sendStartedAt = Date.now();
-      try {
-        await StreamServer.sendWithTimeout(conn, opts);
-      } catch (e) {
-        hilog.error(DOMAIN, TAG, 'conn#%{public}d local send failed pos=%{public}d len=%{public}d: %{public}s',
-          connId, pos, data.length, JSON.stringify(e));
-        throw new ClientSendError(JSON.stringify(e));
-      }
-      hilog.debug(DOMAIN, TAG, 'conn#%{public}d chunk pos=%{public}d len=%{public}d smb=%{public}dms send=%{public}dms',
-        connId, pos, data.length, smbMs, Date.now() - sendStartedAt);
-      pos += data.length;
-      remaining -= data.length;
+    } finally {
+      this.activeStreams -= 1;
+      this.lastStreamActiveAt = Date.now();
     }
   }
 
