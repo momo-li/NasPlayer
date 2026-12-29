@@ -25,13 +25,13 @@ export class PdfFileCache {
       throw new Error('文件为空或不可读');
     }
     const dir = PdfFileCache.dir(ctx);
-    if (!fileIo.accessSync(dir)) {
-      fileIo.mkdirSync(dir, true);
+    if (!(await fileIo.access(dir))) {
+      await fileIo.mkdir(dir, true);
     }
     const localPath = PdfFileCache.localPathFor(ctx, relPath);
-    if (fileIo.accessSync(localPath)) {
+    if (await fileIo.access(localPath)) {
       try {
-        if (fileIo.statSync(localPath).size === size) {
+        if ((await fileIo.stat(localPath)).size === size) {
           return localPath;
         }
       } catch (e) {
@@ -40,9 +40,10 @@ export class PdfFileCache {
       }
       PdfFileCache.cleanup(localPath);
     }
-    const file = fileIo.openSync(localPath,
-      fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
     const smb = SmbService.getInstance();
+    const file: fileIo.File = await fileIo.open(localPath,
+      fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+    let complete: boolean = false;
     try {
       let written = 0;
       onProgress(0, size);
@@ -53,21 +54,27 @@ export class PdfFileCache {
           throw new Error('读取数据为空');
         }
         const ab = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
-        fileIo.writeSync(file.fd, ab);
+        const bytes: number = await fileIo.write(file.fd, ab);
+        if (bytes !== ab.byteLength) {
+          throw new Error('PDF 缓存写入不完整');
+        }
         written += data.length;
         onProgress(written, size);
       }
+      complete = true;
     } catch (e) {
-      PdfFileCache.closeQuietly(file);
-      PdfFileCache.cleanup(localPath);
       hilog.error(DOMAIN, TAG, 'pdf download failed path=%{public}s err=%{public}s', relPath,
         JSON.stringify(e));
       if (e instanceof Error) {
         throw e;
       }
       throw new Error('PDF 下载失败，请检查网络');
+    } finally {
+      await PdfFileCache.closeQuietly(file);
+      if (!complete) {
+        PdfFileCache.cleanup(localPath);
+      }
     }
-    PdfFileCache.closeQuietly(file);
     return localPath;
   }
 
@@ -85,9 +92,9 @@ export class PdfFileCache {
     }
   }
 
-  private static closeQuietly(file: fileIo.File): void {
+  private static async closeQuietly(file: fileIo.File): Promise<void> {
     try {
-      fileIo.closeSync(file);
+      await fileIo.close(file);
     } catch (e) {
       hilog.debug(DOMAIN, TAG, 'pdf file close failed: %{public}s', JSON.stringify(e));
     }
